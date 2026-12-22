@@ -149,6 +149,12 @@ struct zmesh_intent_ir {
 	bool     roam_11r;
 	uint16_t mdid;
 	uint8_t  band_mask;   /* 0=all bands, bit0=2.4G, bit1=5G, bit2=6G */
+	/* Optional per-band 5G credential override (smart-connect off).
+	 * When ssid_5g[] is non-empty, agents apply these credentials to
+	 * 5G-band radios instead of the shared ssid/passphrase/akm_mask. */
+	uint8_t  akm_mask_5g;
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
 };
 
 struct zmesh_roam_req_ir {

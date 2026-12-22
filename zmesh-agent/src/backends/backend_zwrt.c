@@ -368,13 +368,13 @@ static zmesh_err_t zwrt_probe_radio(struct zmesh_radio_ir *out)
 	return zwrt_probe_radios(out, 1U, &n, NULL, 0U, NULL, 0U);
 }
 
-static const char *akm_to_uci_enc(const struct zmesh_intent_ir *intent)
+static const char *akm_to_uci_enc(uint8_t akm_mask, const char *pass)
 {
-	if (!intent || !intent->passphrase[0] || intent->akm_mask == ZMESH_AKM_OPEN)
+	if (!pass || !pass[0] || akm_mask == ZMESH_AKM_OPEN)
 		return "none";
-	if (intent->akm_mask == ZMESH_AKM_SAE)
+	if (akm_mask == ZMESH_AKM_SAE)
 		return "sae";
-	if (intent->akm_mask == ZMESH_AKM_PSK2)
+	if (akm_mask == ZMESH_AKM_PSK2)
 		return "psk2+ccmp";
 	return "sae-mixed";
 }
@@ -392,6 +392,27 @@ static bool radio_matches_band_mask(const char *dev_name, size_t n_rad, uint8_t 
 		}
 	}
 	return true;
+}
+
+/* True when the named radio operates on the given band (0=2.4G, 1=5G, 2=6G). */
+static bool radio_is_band(const char *dev_name, size_t n_rad, uint8_t band)
+{
+	size_t i;
+
+	for (i = 0U; i < n_rad; ++i) {
+		if (strcmp(g_radios[i].uci_name, dev_name) == 0)
+			return g_radios[i].band == band;
+	}
+	return false;
+}
+
+/* Per-iface effective credentials: 5G-band radios use the per-band override
+ * when the controller supplied one (smart-connect disabled); all other
+ * radios (and every radio when no override exists) use the shared values. */
+static bool iface_uses_5g_override(const struct zmesh_intent_ir *intent,
+				   const struct zwrt_iface_cfg *vi, size_t n_rad)
+{
+	return intent->ssid_5g[0] != '\0' && radio_is_band(vi->device, n_rad, 1U);
 }
 
 static void spawn_exec_detached(char *const argv[])
@@ -676,11 +697,12 @@ static void uci_add_list_kv(const char *key, const char *val)
 
 static size_t emit_sandbox_roam_opts(char *buf, size_t cap, size_t off,
 				     const struct zmesh_intent_ir *intent,
+				     const char *e_ssid, const char *e_pass,
 				     const char *enc)
 {
 	uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
 	bool can_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
-		      strlen(intent->passphrase) >= 8U;
+		      strlen(e_pass) >= 8U;
 	bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
 
 	off += (size_t)snprintf(buf + off, cap - off,
@@ -695,8 +717,7 @@ static size_t emit_sandbox_roam_opts(char *buf, size_t cap, size_t off,
 					(unsigned)mdid);
 		if (is_sae) {
 			char kh[33];
-			if (zmesh_derive_ft_kh_key(intent->passphrase, mdid,
-						   intent->ssid, kh)) {
+			if (zmesh_derive_ft_kh_key(e_pass, mdid, e_ssid, kh)) {
 				off += (size_t)snprintf(buf + off, cap - off,
 							"\toption ft_psk_generate_local '0'\n"
 							"\tlist r0kh 'ff:ff:ff:ff:ff:ff,*,%s'\n"
@@ -726,6 +747,9 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 	bool wrote_ssid = false, wrote_enc = false, wrote_key = false;
 	char cur_sec[32] = "";
 	size_t i;
+	const char *e_ssid = intent->ssid;
+	const char *e_pass = intent->passphrase;
+	const char *e_enc = enc;
 
 	build_path(path, sizeof(path), "/etc/config/wireless");
 	fp = fopen(path, "r");
@@ -747,19 +771,20 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 					out_off += (size_t)snprintf(g_out_buf + out_off,
 								    sizeof(g_out_buf) - out_off,
 								    "\toption ssid '%s'\n",
-								    intent->ssid);
+								    e_ssid);
 				if (!wrote_enc)
 					out_off += (size_t)snprintf(g_out_buf + out_off,
 								    sizeof(g_out_buf) - out_off,
 								    "\toption encryption '%s'\n",
-								    enc);
-				if (!wrote_key && strcmp(enc, "none") != 0 && intent->passphrase[0])
+								    e_enc);
+				if (!wrote_key && strcmp(e_enc, "none") != 0 && e_pass[0])
 					out_off += (size_t)snprintf(g_out_buf + out_off,
 								    sizeof(g_out_buf) - out_off,
 								    "\toption key '%s'\n",
-								    intent->passphrase);
+								    e_pass);
 				out_off = emit_sandbox_roam_opts(g_out_buf, sizeof(g_out_buf),
-								 out_off, intent, enc);
+								 out_off, intent, e_ssid, e_pass,
+								 e_enc);
 			}
 			in_target_iface = false;
 			wrote_ssid = wrote_enc = wrote_key = false;
@@ -778,6 +803,16 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 					    radio_matches_band_mask(g_ifaces[i].device, n_rad,
 								    intent->band_mask)) {
 						in_target_iface = true;
+						if (iface_uses_5g_override(intent, &g_ifaces[i], n_rad)) {
+							e_ssid = intent->ssid_5g;
+							e_pass = intent->passphrase_5g;
+							e_enc = akm_to_uci_enc(intent->akm_mask_5g,
+										 intent->passphrase_5g);
+						} else {
+							e_ssid = intent->ssid;
+							e_pass = intent->passphrase;
+							e_enc = enc;
+						}
 						break;
 					}
 				}
@@ -804,23 +839,23 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			if (strcmp(tok2, "ssid") == 0) {
 				out_off += (size_t)snprintf(g_out_buf + out_off,
 							    sizeof(g_out_buf) - out_off,
-							    "\toption ssid '%s'\n", intent->ssid);
+							    "\toption ssid '%s'\n", e_ssid);
 				wrote_ssid = true;
 				continue;
 			}
 			if (strcmp(tok2, "encryption") == 0) {
 				out_off += (size_t)snprintf(g_out_buf + out_off,
 							    sizeof(g_out_buf) - out_off,
-							    "\toption encryption '%s'\n", enc);
+							    "\toption encryption '%s'\n", e_enc);
 				wrote_enc = true;
 				continue;
 			}
 			if (strcmp(tok2, "key") == 0) {
-				if (strcmp(enc, "none") != 0 && intent->passphrase[0])
+				if (strcmp(e_enc, "none") != 0 && e_pass[0])
 					out_off += (size_t)snprintf(g_out_buf + out_off,
 								    sizeof(g_out_buf) - out_off,
 								    "\toption key '%s'\n",
-								    intent->passphrase);
+								    e_pass);
 				wrote_key = true;
 				continue;
 			}
@@ -839,17 +874,17 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 		if (!wrote_ssid)
 			out_off += (size_t)snprintf(g_out_buf + out_off,
 						    sizeof(g_out_buf) - out_off,
-						    "\toption ssid '%s'\n", intent->ssid);
+						    "\toption ssid '%s'\n", e_ssid);
 		if (!wrote_enc)
 			out_off += (size_t)snprintf(g_out_buf + out_off,
 						    sizeof(g_out_buf) - out_off,
-						    "\toption encryption '%s'\n", enc);
-		if (!wrote_key && strcmp(enc, "none") != 0 && intent->passphrase[0])
+						    "\toption encryption '%s'\n", e_enc);
+		if (!wrote_key && strcmp(e_enc, "none") != 0 && e_pass[0])
 			out_off += (size_t)snprintf(g_out_buf + out_off,
 						    sizeof(g_out_buf) - out_off,
-						    "\toption key '%s'\n", intent->passphrase);
+						    "\toption key '%s'\n", e_pass);
 		out_off = emit_sandbox_roam_opts(g_out_buf, sizeof(g_out_buf),
-						 out_off, intent, enc);
+						 out_off, intent, e_ssid, e_pass, e_enc);
 	}
 	fclose(fp);
 
@@ -926,24 +961,23 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		return ZMESH_ERR_INVAL;
 	if (!is_safe_uci_val(intent->ssid) || !is_safe_uci_val(intent->passphrase))
 		return ZMESH_ERR_INVAL;
+	if (intent->ssid_5g[0] &&
+	    (!is_safe_uci_val(intent->ssid_5g) || !is_safe_uci_val(intent->passphrase_5g)))
+		return ZMESH_ERR_INVAL;
 
 	parse_wireless_uci(&n_rad, &n_if);
-	enc = akm_to_uci_enc(intent);
+	enc = akm_to_uci_enc(intent->akm_mask, intent->passphrase);
 
 	{
 		uint16_t want_mdid = intent->mdid ? intent->mdid : 0x5A4DU;
-		char want_md_s[8], want_r0[64] = "";
-		bool want_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
-			       strlen(intent->passphrase) >= 8U;
-		bool want_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
+		char want_md_s[8], want_r0[64], kh[33];
+		bool want_ft, want_sae;
+
 		(void)snprintf(want_md_s, sizeof(want_md_s), "%04x", (unsigned)want_mdid);
-		if (want_ft && want_sae) {
-			char kh[33];
-			if (zmesh_derive_ft_kh_key(intent->passphrase, want_mdid, intent->ssid, kh))
-				(void)snprintf(want_r0, sizeof(want_r0), "ff:ff:ff:ff:ff:ff,*,%s", kh);
-		}
 		for (i = 0U; i < n_if; ++i) {
 			const struct zwrt_iface_cfg *vi = &g_ifaces[i];
+			const char *e_ssid, *e_pass, *e_enc;
+
 			if (!vi->uci_name[0] || strcmp(vi->mode, "ap") != 0)
 				continue;
 			if (vi->network[0] && strcmp(vi->network, "lan") != 0)
@@ -951,9 +985,26 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
 				continue;
 			matched++;
-			if (strcmp(vi->ssid, intent->ssid) != 0 ||
-			    strcmp(vi->encryption, enc) != 0 ||
-			    (strcmp(enc, "none") != 0 && strcmp(vi->key, intent->passphrase) != 0) ||
+			if (iface_uses_5g_override(intent, vi, n_rad)) {
+				e_ssid = intent->ssid_5g;
+				e_pass = intent->passphrase_5g;
+				e_enc = akm_to_uci_enc(intent->akm_mask_5g, intent->passphrase_5g);
+			} else {
+				e_ssid = intent->ssid;
+				e_pass = intent->passphrase;
+				e_enc = enc;
+			}
+			want_ft = intent->roam_11r && strcmp(e_enc, "none") != 0 &&
+				  strlen(e_pass) >= 8U;
+			want_sae = (strcmp(e_enc, "sae") == 0 || strcmp(e_enc, "sae-mixed") == 0);
+			want_r0[0] = '\0';
+			if (want_ft && want_sae) {
+				if (zmesh_derive_ft_kh_key(e_pass, want_mdid, e_ssid, kh))
+					(void)snprintf(want_r0, sizeof(want_r0), "ff:ff:ff:ff:ff:ff,*,%s", kh);
+			}
+			if (strcmp(vi->ssid, e_ssid) != 0 ||
+			    strcmp(vi->encryption, e_enc) != 0 ||
+			    (strcmp(e_enc, "none") != 0 && strcmp(vi->key, e_pass) != 0) ||
 			    vi->ieee80211r != want_ft ||
 			    (want_ft && strcasecmp(vi->mobility_domain, want_md_s) != 0) ||
 			    (want_ft && want_sae && (strcmp(vi->ft_psk_gen, "0") != 0 || strcmp(vi->r0kh, want_r0) != 0)) ||
@@ -999,31 +1050,43 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			return ZMESH_ERR_IO;
 	} else if (!g_dry_run) {
 		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
-		bool can_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
-			      strlen(intent->passphrase) >= 8U;
-		bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
-		char md_s[8], kh[33] = "";
+		char md_s[8], kh[33];
+		bool can_ft, is_sae;
 		(void)snprintf(md_s, sizeof(md_s), "%04x", (unsigned)mdid);
-		if (can_ft && is_sae)
-			(void)zmesh_derive_ft_kh_key(intent->passphrase, mdid, intent->ssid, kh);
 
 		for (i = 0U; i < n_if; ++i) {
 			const struct zwrt_iface_cfg *vi = &g_ifaces[i];
 			char key_buf[80];
+			const char *e_ssid, *e_pass, *e_enc;
 			if (!vi->uci_name[0] || strcmp(vi->mode, "ap") != 0)
 				continue;
 			if (vi->network[0] && strcmp(vi->network, "lan") != 0)
 				continue;
 			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
 				continue;
+			if (iface_uses_5g_override(intent, vi, n_rad)) {
+				e_ssid = intent->ssid_5g;
+				e_pass = intent->passphrase_5g;
+				e_enc = akm_to_uci_enc(intent->akm_mask_5g, intent->passphrase_5g);
+			} else {
+				e_ssid = intent->ssid;
+				e_pass = intent->passphrase;
+				e_enc = enc;
+			}
+			can_ft = intent->roam_11r && strcmp(e_enc, "none") != 0 &&
+				 strlen(e_pass) >= 8U;
+			is_sae = (strcmp(e_enc, "sae") == 0 || strcmp(e_enc, "sae-mixed") == 0);
+			kh[0] = '\0';
+			if (can_ft && is_sae)
+				(void)zmesh_derive_ft_kh_key(e_pass, mdid, e_ssid, kh);
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ssid", vi->uci_name);
-			uci_set_kv(key_buf, intent->ssid);
+			uci_set_kv(key_buf, e_ssid);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.encryption", vi->uci_name);
-			uci_set_kv(key_buf, enc);
+			uci_set_kv(key_buf, e_enc);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.key", vi->uci_name);
-			if (strcmp(enc, "none") != 0 && intent->passphrase[0])
-				uci_set_kv(key_buf, intent->passphrase);
+			if (strcmp(e_enc, "none") != 0 && e_pass[0])
+				uci_set_kv(key_buf, e_pass);
 			else
 				uci_del_k(key_buf);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.disabled", vi->uci_name);
@@ -1081,9 +1144,10 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 	if (log_buf && log_sz > 0U) {
 		(void)snprintf(log_buf, log_sz,
-			       "zwrt: applied ssid=%s enc=%s band_mask=0x%x changed=%zu/%zu%s",
+			       "zwrt: applied ssid=%s enc=%s band_mask=0x%x changed=%zu/%zu%s%s",
 			       intent->ssid, enc, (unsigned)intent->band_mask,
-			       changed, matched, g_dry_run ? " (dry-run)" : "");
+			       changed, matched, g_dry_run ? " (dry-run)" : "",
+			       intent->ssid_5g[0] ? " 5g-override" : "");
 	}
 	return ZMESH_OK;
 }
